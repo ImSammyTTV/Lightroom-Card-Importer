@@ -79,7 +79,10 @@ final class ImportModel: ObservableObject {
     private let historyURL: URL
     private let libraryHintURL: URL
     var done = Set<String>()        // only touched on `queue`
-    var running = false             // only touched on the main thread
+    var running = false {           // only touched on the main thread
+        didSet { if oldValue && !running { DispatchQueue.main.async { self.startWaiting() } } }
+    }
+    private var waiting: [URL] = [] // cards put in during an import; main thread only
     private var lastReport = Date.distantPast // only touched on `queue`
     private var checkingUpdate = false          // main thread only
     private var updateNotified = false
@@ -95,7 +98,7 @@ final class ImportModel: ObservableObject {
         historyURL = dir.appendingPathComponent("history.log")
         libraryHintURL = dir.appendingPathComponent("library.txt")
 
-        deleteAfter = defaults.object(forKey: "deleteAfter") as? Bool ?? true
+        deleteAfter = defaults.object(forKey: "deleteAfter") as? Bool ?? false // off until you turn it on
         autoUpdate = defaults.object(forKey: "autoUpdate") as? Bool ?? true
         importRaw = defaults.object(forKey: "importRaw") as? Bool ?? true
         importJpeg = defaults.object(forKey: "importJpeg") as? Bool ?? true
@@ -249,11 +252,12 @@ final class ImportModel: ObservableObject {
                 guard unzip.terminationStatus == 0, fm.fileExists(atPath: newApp.path) else { throw ImportError.badArchive }
 
                 let cur = current.path, new = newApp.path
-                let script = "sleep 1; mv \"\(cur)\" \"\(cur).old\" && mv \"\(new)\" \"\(cur)\" && rm -rf \"\(cur).old\"; " +
-                             "[ -e \"\(cur)\" ] || mv \"\(cur).old\" \"\(cur)\"; open \"\(cur)\""
+                // the paths are passed as $1 and $2, so special characters in them can't break the script
+                let script = #"sleep 1; mv "$1" "$1.old" && mv "$2" "$1" && rm -rf "$1.old"; "# +
+                             #"[ -e "$1" ] || mv "$1.old" "$1"; open "$1""#
                 let sh = Process()
                 sh.executableURL = URL(fileURLWithPath: "/bin/sh")
-                sh.arguments = ["-c", script]
+                sh.arguments = ["-c", script, "sh", cur, new]
                 try sh.run()
                 await MainActor.run { NSApplication.shared.terminate(nil) }
             } catch {
@@ -314,7 +318,11 @@ final class ImportModel: ObservableObject {
     // MARK: - import
 
     private func startImport(_ volumes: [URL]) {
-        guard !running, !volumes.isEmpty else { return }
+        guard !volumes.isEmpty else { return }
+        if running { // wait for the current import to finish, then startWaiting() picks these up
+            for v in volumes where !waiting.contains(v) { waiting.append(v) }
+            return
+        }
         running = true
         busy = true
         finished = false
@@ -328,6 +336,13 @@ final class ImportModel: ObservableObject {
                 self.refreshCards()
             }
         }
+    }
+
+    private func startWaiting() {
+        guard !running else { return } // called again when that import ends
+        let next = waiting.filter { hasDCIM($0) } // skip any taken out before their turn
+        waiting.removeAll()
+        startImport(next)
     }
 
     private func ui(_ f: @escaping () -> Void) { DispatchQueue.main.async(execute: f) }
@@ -352,10 +367,12 @@ final class ImportModel: ObservableObject {
 
         report("Checking library", "\(files.count) files on card", 0, force: true)
         let index = libraryIndex(lib)
+        var libHashes: [String: Data] = [:]
         var todo: [CardFile] = []
-        for f in files {
-            if index[nameSize(f)] != nil || index[sizeTime(f)] != nil { continue } // already in the library
-            if done.contains(key(f)) { continue } // copied before but since removed: leave it alone
+        for (i, f) in files.enumerated() {
+            if done.contains(key(f)) { continue } // copied before (even if since removed): leave it alone
+            report("Checking library", f.name, 100.0 * Double(i) / Double(files.count))
+            if inLibrary(f, index: index, libHashes: &libHashes) { remember(f); continue } // so it's only hashed once
             todo.append(f)
         }
 
@@ -410,6 +427,10 @@ final class ImportModel: ObservableObject {
         }
         let part = URL(fileURLWithPath: dest.path + ".part") // .part so a half-copied file is never mistaken for a photo
 
+        // Whatever goes wrong (e.g. the card is pulled out), don't leave a half-written file in the library.
+        var finished = false
+        defer { if !finished { try? fm.removeItem(at: part) } }
+
         fm.createFile(atPath: part.path, contents: nil)
         let inp = try FileHandle(forReadingFrom: f.url)
         let out = try FileHandle(forWritingTo: part)
@@ -424,27 +445,47 @@ final class ImportModel: ObservableObject {
                 copiedBytes += Int64(data.count)
                 progress(copiedBytes)
             }
+            // onto the disk itself, not just the cache: the card may be cleared soon
+            if fcntl(out.fileDescriptor, F_FULLFSYNC) == -1 { try out.synchronize() } // not every disk supports the first
             try inp.close()
             try out.close()
         } catch {
             try? inp.close()
             try? out.close()
-            try? fm.removeItem(at: part)
             throw error
         }
 
         let srcHash = Data(hasher.finalize())
         let dstHash = try sha256(part, progress: { b in progress(f.size + b) })
-        guard srcHash == dstHash else {
-            try? fm.removeItem(at: part)
-            throw ImportError.verifyFailed
-        }
+        guard srcHash == dstHash else { throw ImportError.verifyFailed }
+        try? fm.setAttributes([.modificationDate: f.mtime], ofItemAtPath: part.path)
         try fm.moveItem(at: part, to: dest)
-        try? fm.setAttributes([.modificationDate: f.mtime], ofItemAtPath: dest.path)
+        finished = true
+        let dir = open(folder.path, O_RDONLY) // make sure the rename is on the disk too
+        if dir >= 0 {
+            if fcntl(dir, F_FULLFSYNC) == -1 { fsync(dir) }
+            close(dir)
+        }
+        remember(f)
+    }
 
+    private func remember(_ f: CardFile) {
         let k = key(f)
         done.insert(k)
         appendLine(k, to: logURL)
+    }
+
+    /// True only if the library holds an identical copy. Name, size and time aren't proof on their own: uncompressed
+    /// RAW files are all the same size, so the shots in a burst look alike. If in doubt the file is copied.
+    private func inLibrary(_ f: CardFile, index: [String: [String]], libHashes: inout [String: Data]) -> Bool {
+        let cands = Set((index[nameSize(f)] ?? []) + (index[sizeTime(f)] ?? []))
+        guard !cands.isEmpty, let h = try? sha256(f.url) else { return false } // if unreadable, the copy reports it
+        for c in cands {
+            let known = libHashes[c] ?? (try? sha256(URL(fileURLWithPath: c))) ?? Data()
+            libHashes[c] = known
+            if known == h { return true }
+        }
+        return false
     }
 
     /// Deletes a card file only if a file in the library has the same SHA-256.

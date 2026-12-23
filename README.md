@@ -56,7 +56,7 @@ is thrown away, never kept.
 <td valign="top">
 
 ### 🧹 Clears the card, safely
-Optionally deletes from the card, but **only files it has proven are in your library** with an identical hash.
+Can delete from the card once you switch it on (it's **off by default**), but **only files it has proven are in your library** with an identical hash.
 If anything fails, the card is left alone.
 
 </td>
@@ -132,10 +132,10 @@ Click the tray / menu bar icon for a window with progress, detected cards, recen
 3. **Choose where your photos go.** On Windows the app asks the first time it runs. On Mac it uses
    `~/Pictures/Photography/Photos` until you pick another folder with **Change…** in the window.
 4. **Install the [Lightroom plugin](#-lightroom-plugin)** so new photos appear in your catalog by themselves.
-5. **Plug in a card.** Watch it import, then check the result with the delete option **off** the first time.
+5. **Plug in a card.** Watch it import, then check the photos in Lightroom.
 
 > [!TIP]
-> First time? Switch **Delete files from card after import** off, run an import, and check the photos in
+> **Delete files from card after import** is off to begin with. Run an import first and check the photos in
 > Lightroom. Switch it on once you trust it.
 
 ---
@@ -157,8 +157,9 @@ Card or drone ──▶ Card Importer ──▶ Photos/2026/2026-10-06/ ──�
    re-checked against the library and removed only if the hashes match.
 5. The Lightroom plugin notices the new files and adds them to the catalog.
 
-**How duplicates are spotted:** by size and modified time (2 second tolerance, so renamed files still match),
-or by name and size. The app also keeps a small log of what it has copied, in `%AppData%\CardImporter` on
+**How duplicates are spotted:** library files with the same size and time (2 second tolerance, so renamed files still
+match), or the same name and size, are compared by hash, and a card file is only skipped if it's identical. (Phone files
+can't be hashed, so for those the size, time and name decide.) The app also keeps a small log of what it has copied, in `%AppData%\CardImporter` on
 Windows and `~/Library/Application Support/CardImporter` on Mac.
 
 ---
@@ -241,7 +242,8 @@ The plugin watches whichever photo folder you chose in the app. The app saves it
 (`%AppData%\CardImporter` or `~/Library/Application Support/CardImporter`) and the plugin reads it on every check,
 so changing the folder needs nothing else.
 
-**Library → Plug-in Extras → Sync new photos now** checks straight away. To turn the plugin off, disable it in the
+**Library → Plug-in Extras → Sync new photos now** checks straight away. Photos you remove from the catalog but keep
+on disk stay out; **Add back photos removed from the catalog** in the same menu brings them back. To turn the plugin off, disable it in the
 Plug-in Manager.
 
 > [!NOTE]

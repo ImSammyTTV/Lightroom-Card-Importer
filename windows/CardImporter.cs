@@ -70,6 +70,8 @@ class CardImporter : ApplicationContext
     readonly FlyoutForm ui = new FlyoutForm();
     readonly HashSet<string> done = new HashSet<string>();
     readonly HashSet<string> seen = new HashSet<string>();
+    readonly List<string> waiting = new List<string>(); // cards to import, in order (only touched on the UI thread)
+    string importing;                                   // the card being imported now, or the last one (UI thread)
     readonly List<string> history = new List<string>();
     readonly string logFile, historyFile;
     readonly object gate = new object();
@@ -386,6 +388,7 @@ class CardImporter : ApplicationContext
     void StartPhoneImport(PhoneDevice dev)
     {
         lock (gate) { if (busy) return; busy = true; }
+        importing = null;
         if (!ui.Visible) { autoShown = true; ui.Open(false, TrayCenter()); }
         var t = new Thread(() => ImportPhone(dev));
         t.SetApartmentState(ApartmentState.STA);
@@ -786,7 +789,7 @@ class CardImporter : ApplicationContext
     static bool ReadDeleteSetting()
     {
         using (var k = Registry.CurrentUser.OpenSubKey(SettingsKey))
-            return k == null || !"0".Equals(k.GetValue("DeleteAfterImport") as string);
+            return k != null && "1".Equals(k.GetValue("DeleteAfterImport") as string); // off until you turn it on
     }
 
     static void WriteDeleteSetting(bool on)
@@ -822,16 +825,31 @@ class CardImporter : ApplicationContext
         seen.Clear();
         foreach (var d in drives) seen.Add(d);
 
+        // Cards are imported one at a time. Any others wait here and are started by a later timer tick,
+        // so a second card (or one put in during an import) is never forgotten.
+        bool working;
+        lock (gate) working = busy;
+        waiting.RemoveAll(d => !drives.Contains(d)); // taken out before its turn
+        bool anyCard = false;
         foreach (var d in fresh)
         {
             if (!Directory.Exists(Path.Combine(d, "DCIM"))) continue;
+            anyCard = true;
+            if (waiting.Contains(d) || (force && working && d == importing)) continue;
+            waiting.Add(d);
+        }
+
+        if (waiting.Count > 0)
+        {
             lock (gate) { if (busy) return; busy = true; }
-            string drive = d;
+            string drive = waiting[0];
+            waiting.RemoveAt(0);
+            importing = drive;
             if (!ui.Visible) { autoShown = true; ui.Open(false, TrayCenter()); } // appear without stealing focus
             new Thread(() => Import(drive)) { IsBackground = true }.Start();
             return;
         }
-        if (force && phonesEnabled) ImportNowPhones();
+        if (force && !anyCard && phonesEnabled) ImportNowPhones();
     }
 
     void Import(string drive)
@@ -845,14 +863,17 @@ class CardImporter : ApplicationContext
                 .EnumerateFiles("*", SearchOption.AllDirectories)
                 .Where(f => Wanted(f.Extension)).ToList();
 
-            // Skip anything already in the library (by size+time or name+size), e.g. imported by hand.
+            // Skip anything already in the library, e.g. imported by hand.
             Report("Checking library", files.Count + " files on card", 0);
             var lib = LibraryIndex();
+            var libHashes = new Dictionary<string, byte[]>();
             var todo = new List<FileInfo>();
-            foreach (var f in files)
+            for (int i = 0; i < files.Count; i++)
             {
-                if (lib.ContainsKey(SizeTime(f)) || lib.ContainsKey(NameSize(f))) continue;
-                if (done.Contains(Key(f))) continue; // copied before but since removed from the library: leave it alone
+                var f = files[i];
+                if (done.Contains(Key(f))) continue; // copied before (even if since removed from the library): leave it alone
+                Report("Checking library", f.Name, 100.0 * i / files.Count);
+                if (InLibrary(f, lib, libHashes)) { Remember(f); continue; } // remembered, so it's only hashed once
                 todo.Add(f);
             }
 
@@ -910,26 +931,76 @@ class CardImporter : ApplicationContext
             dest = Path.Combine(folder, Path.GetFileNameWithoutExtension(f.Name) + "_" + (i++) + f.Extension);
         string part = dest + ".part"; // .part so a half-copied file is never mistaken for a photo
 
-        byte[] srcHash;
-        long copied = 0;
-        using (var inp = File.OpenRead(f.FullName))
-        using (var outp = File.Create(part))
-        using (var h = IncrementalHash.CreateHash(HashAlgorithmName.SHA256))
+        try
         {
-            var buf = new byte[4 * 1024 * 1024];
-            int r;
-            while ((r = inp.Read(buf, 0, buf.Length)) > 0)
+            byte[] srcHash;
+            long copied = 0;
+            using (var inp = File.OpenRead(f.FullName))
+            using (var outp = File.Create(part))
+            using (var h = IncrementalHash.CreateHash(HashAlgorithmName.SHA256))
             {
-                outp.Write(buf, 0, r); h.AppendData(buf, 0, r);
-                copied += r; progress(copied);
+                var buf = new byte[4 * 1024 * 1024];
+                int r;
+                while ((r = inp.Read(buf, 0, buf.Length)) > 0)
+                {
+                    outp.Write(buf, 0, r); h.AppendData(buf, 0, r);
+                    copied += r; progress(copied);
+                }
+                srcHash = h.GetHashAndReset();
+                outp.Flush(true); // onto the disk itself, not just Windows' cache: the card may be cleared soon
             }
-            srcHash = h.GetHashAndReset();
+            if (!srcHash.SequenceEqual(Sha(part, b => progress(f.Length + b)))) throw new IOException("Verification failed after copy");
+            File.SetLastWriteTimeUtc(part, f.LastWriteTimeUtc);
+            if (!MoveFileEx(part, dest, MOVEFILE_WRITE_THROUGH)) throw new IOException("Couldn't finish the copy", new System.ComponentModel.Win32Exception());
         }
-        if (!srcHash.SequenceEqual(Sha(part, b => progress(f.Length + b)))) { File.Delete(part); throw new IOException("Verification failed after copy"); }
-        File.Move(part, dest);
-        File.SetLastWriteTime(dest, f.LastWriteTime);
+        catch
+        {
+            // e.g. the card was pulled out: don't leave a half-written file in the library
+            try { File.Delete(part); } catch { }
+            throw;
+        }
+        Remember(f);
+    }
+
+    const int MOVEFILE_WRITE_THROUGH = 8; // don't return until the rename is on the disk
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+    static extern bool MoveFileEx(string from, string to, int flags);
+
+    void Remember(FileInfo f)
+    {
         done.Add(Key(f));
         File.AppendAllText(logFile, Key(f) + Environment.NewLine);
+    }
+
+    // Library files that might be this one: same name and size, or same size and time.
+    static List<string> Candidates(FileInfo f, Dictionary<string, List<string>> lib)
+    {
+        var cands = new List<string>();
+        List<string> p;
+        if (lib.TryGetValue(NameSize(f), out p)) cands.AddRange(p);
+        if (lib.TryGetValue(SizeTime(f), out p)) cands.AddRange(p);
+        return cands.Distinct().ToList();
+    }
+
+    // True only if the library holds an identical copy. Name, size and time aren't proof on their own: uncompressed
+    // RAW files are all the same size, so the shots in a burst look alike. If in doubt the file is copied.
+    static bool InLibrary(FileInfo f, Dictionary<string, List<string>> lib, Dictionary<string, byte[]> libHashes)
+    {
+        var cands = Candidates(f, lib);
+        if (cands.Count == 0) return false;
+        byte[] h;
+        try { h = Sha(f.FullName, null); } catch { return false; } // the copy will fail too, and report it
+        foreach (var c in cands)
+        {
+            byte[] lh;
+            if (!libHashes.TryGetValue(c, out lh))
+            {
+                try { lh = Sha(c, null); } catch { lh = new byte[0]; }
+                libHashes[c] = lh;
+            }
+            if (h.SequenceEqual(lh)) return true;
+        }
+        return false;
     }
 
     // Deletes a card file only if a file in the library has the same SHA-256.
@@ -949,11 +1020,7 @@ class CardImporter : ApplicationContext
             bool safe = false;
             try
             {
-                var cands = new List<string>();
-                List<string> p;
-                if (lib.TryGetValue(NameSize(f), out p)) cands.AddRange(p);
-                if (lib.TryGetValue(SizeTime(f), out p)) cands.AddRange(p);
-                cands = cands.Distinct().Where(c => new FileInfo(c).Length == f.Length).ToList();
+                var cands = Candidates(f, lib).Where(c => new FileInfo(c).Length == f.Length).ToList();
                 if (cands.Count > 0)
                 {
                     var h = Sha(f.FullName, prog);
@@ -1008,7 +1075,7 @@ class CardImporter : ApplicationContext
             l.Add(path);
         };
         if (!Directory.Exists(Library)) return idx;
-        foreach (var f in new DirectoryInfo(Library).EnumerateFiles("*", SearchOption.AllDirectories))
+        foreach (var f in ReadableFiles(new DirectoryInfo(Library), 0))
         {
             if (!Ext.Contains(f.Extension.ToLower()) || f.Length == 0) continue;
             add(NameSize(f), f.FullName);
@@ -1016,6 +1083,23 @@ class CardImporter : ApplicationContext
             foreach (long d in new long[] { -1, 0, 1 }) add("T|" + f.Length + "|" + (t + d), f.FullName);
         }
         return idx;
+    }
+
+    // Every file under a folder, skipping folders Windows won't let us read (such as System Volume Information when
+    // the library is a whole drive). Missing one can only cause an extra copy, never a skipped photo.
+    static IEnumerable<FileInfo> ReadableFiles(DirectoryInfo dir, int depth)
+    {
+        FileInfo[] files = null;
+        DirectoryInfo[] subs = null;
+        try { files = dir.GetFiles(); subs = dir.GetDirectories(); }
+        catch (Exception ex)
+        {
+            if (depth == 0) throw; // the library itself can't be read
+            LogError("Skipped unreadable folder " + dir.Name, ex);
+        }
+        if (files != null) foreach (var f in files) yield return f;
+        if (subs != null && depth < 32) // the limit stops a folder link that points back at itself
+            foreach (var s in subs) foreach (var f in ReadableFiles(s, depth + 1)) yield return f;
     }
 
     static string Key(string name, long size, DateTime utc) { return name + "|" + size + "|" + utc.Ticks; }

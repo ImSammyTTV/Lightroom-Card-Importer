@@ -2,6 +2,22 @@
 
 Each release's notes come from its section here (the heading must match the tag, for example `## v1.1.0`).
 
+## Unreleased
+
+- **Deleting from the card is now off until you switch it on.** If you never touched the switch in an earlier version it
+  was on; it will now be off, so turn it on again if you want it.
+- **Photos that only look alike are no longer skipped.** A card file now counts as "already in the library" only if its
+  contents are identical. Before, one with the same size and nearly the same time as another photo (such as a RAW burst)
+  could be missed.
+- **Several cards at once.** A card put in during an import, or together with another card, now waits its turn.
+- **No half-copied files left behind** when a copy fails, for example because the card was pulled out.
+- Copies are written through to the disk before anything is deleted from the card.
+- Windows: a folder that can't be read inside the photo folder no longer stops every import.
+- Mac: updating works when the app is in a folder with unusual characters in its name.
+- Lightroom plugin 1.3.0: photos you remove from the catalog but keep on disk no longer come back after a restart.
+  **Library → Plug-in Extras → Add back photos removed from the catalog** undoes that. Copy the new plugin folder over the
+  old one to get this.
+
 ## v1.1.2
 
 - **Android phones now work on Mac** as well as iPhones and iPads. Set the phone's USB mode to **Photo transfer (PTP)**,

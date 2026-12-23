@@ -6,6 +6,7 @@ return {
   LrInitPlugin = 'Init.lua',
   LrLibraryMenuItems = {
     { title = 'Sync new photos now', file = 'ScanNow.lua' },
+    { title = 'Add back photos removed from the catalog', file = 'AddBack.lua' },
   },
-  VERSION = { major = 1, minor = 2, revision = 1 },
+  VERSION = { major = 1, minor = 3, revision = 0 },
 }
